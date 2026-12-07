@@ -1,5 +1,7 @@
 use eframe::egui::{self, text::CCursor, text::CCursorRange, Key, KeyboardShortcut, Modifiers};
-use std::path::PathBuf;
+use std::{path::PathBuf, time::{Duration, Instant}};
+
+use crate::session::{self, SessionStore};
 
 const BASE_FONT: f32 = 14.0;
 
@@ -57,6 +59,12 @@ pub struct App {
     line_col: (usize, usize),
     close_prompt: Option<usize>,
     message: Option<String>,
+    session_store: SessionStore,
+    last_checkpoint: Option<session::Session>,
+    checkpoint_due: Option<Instant>,
+    checkpoint_error_reported: bool,
+    #[cfg(target_os = "macos")]
+    menu: crate::macos_menu::MacMenu,
 }
 
 fn sc(mods: Modifiers, key: Key) -> KeyboardShortcut {
@@ -68,13 +76,16 @@ fn byte_idx(s: &str, char_idx: usize) -> usize {
 }
 
 impl App {
-    pub fn new() -> Self {
+    pub fn new(ctx: &egui::Context) -> std::io::Result<Self> {
+        let session_store = SessionStore::open_default()?;
+        let session = session_store.load()?;
+        let restored = session.is_some();
         let mut app = Self {
             docs: vec![],
             active: 0,
             next_id: 0,
             wrap: true,
-            dark: true,
+            dark: false,
             status_bar: true,
             zoom: 1.0,
             panel: Panel::None,
@@ -88,12 +99,37 @@ impl App {
             line_col: (1, 1),
             close_prompt: None,
             message: None,
+            session_store,
+            last_checkpoint: session.clone(),
+            checkpoint_due: None,
+            checkpoint_error_reported: false,
+            #[cfg(target_os = "macos")]
+            menu: crate::macos_menu::MacMenu::new(ctx).expect("Could not initialize the macOS menu"),
         };
-        app.new_tab();
-        for arg in std::env::args().skip(1) {
-            app.open_path(PathBuf::from(arg));
+        if let Some(session) = session {
+            app.active = session.active;
+            app.wrap = session.wrap;
+            app.dark = session.dark;
+            app.status_bar = session.status_bar;
+            app.zoom = session.zoom;
+            for cached in session.documents {
+                let id = app.next_id;
+                app.next_id += 1;
+                if let Some((a, b)) = cached.selection {
+                    let editor_id = egui::Id::new(("editor", id));
+                    let mut state = egui::TextEdit::load_state(ctx, editor_id).unwrap_or_default();
+                    state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(a), CCursor::new(b))));
+                    state.store(ctx, editor_id);
+                }
+                app.docs.push(Doc { text: cached.text, saved: cached.saved, path: cached.path, id });
+            }
+        } else {
+            app.new_tab();
         }
-        app
+        for arg in std::env::args().skip(1) {
+            app.open_path_with_empty_tab_policy(PathBuf::from(arg), !restored);
+        }
+        Ok(app)
     }
 
     fn new_tab(&mut self) {
@@ -103,10 +139,14 @@ impl App {
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        self.open_path_with_empty_tab_policy(path, true);
+    }
+
+    fn open_path_with_empty_tab_policy(&mut self, path: PathBuf, replace_empty: bool) {
         match std::fs::read(&path) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes).into_owned();
-                if self.docs.len() == 1 && self.docs[0].path.is_none() && self.docs[0].text.is_empty() {
+                if replace_empty && self.docs.len() == 1 && self.docs[0].path.is_none() && self.docs[0].text.is_empty() {
                     self.docs.clear();
                 }
                 let mut d = Doc::new(self.next_id);
@@ -167,6 +207,58 @@ impl App {
             self.close_prompt = Some(idx);
         } else {
             self.remove_tab(idx);
+        }
+    }
+
+    fn session_snapshot(&self, ctx: &egui::Context) -> session::Session {
+        let documents = self.docs.iter().enumerate().map(|(index, doc)| {
+            let editor_id = egui::Id::new(("editor", doc.id));
+            let selection = if index == self.active && self.pending_sel.is_some() {
+                self.pending_sel
+            } else {
+                egui::TextEdit::load_state(ctx, editor_id)
+                    .and_then(|state| state.cursor.char_range())
+                    .map(|range| (range.primary.index.into(), range.secondary.index.into()))
+            };
+            let len = doc.text.chars().count();
+            session::Document {
+                path: doc.path.clone(),
+                text: doc.text.clone(),
+                saved: doc.saved.clone(),
+                selection: selection.map(|(a, b)| (a.min(len), b.min(len))),
+            }
+        }).collect();
+        session::Session::new(documents, self.active, self.wrap, self.dark, self.status_bar, self.zoom)
+    }
+
+    fn checkpoint(&mut self, ctx: &egui::Context) {
+        let snapshot = self.session_snapshot(ctx);
+        if self.last_checkpoint.as_ref() == Some(&snapshot) {
+            self.checkpoint_due = None;
+            return;
+        }
+        let now = Instant::now();
+        let due = *self.checkpoint_due.get_or_insert(now + Duration::from_secs(2));
+        if now >= due {
+            match self.session_store.save(&snapshot) {
+                Ok(()) => {
+                    self.last_checkpoint = Some(snapshot);
+                    self.checkpoint_due = None;
+                    self.checkpoint_error_reported = false;
+                }
+                Err(error) => {
+                    if !self.checkpoint_error_reported {
+                        self.message = Some(format!(
+                            "Could not cache your session: {error}\n\nYour documents are still open. Notepad will retry."
+                        ));
+                        self.checkpoint_error_reported = true;
+                    }
+                    self.checkpoint_due = Some(now + Duration::from_secs(10));
+                }
+            }
+        }
+        if let Some(due) = self.checkpoint_due {
+            ctx.request_repaint_after(due.saturating_duration_since(Instant::now()));
         }
     }
 
@@ -293,52 +385,63 @@ impl App {
 
     fn handle_shortcuts(&mut self, ctx: &egui::Context) {
         let cmd = Modifiers::COMMAND;
-        let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
         let act = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
-        if act(sc(cmd_shift, Key::S)) {
-            self.save(self.active, true);
-        }
-        if act(sc(cmd, Key::S)) {
-            self.save(self.active, false);
-        }
-        if act(sc(cmd, Key::N)) {
-            self.new_tab();
-        }
-        if act(sc(cmd, Key::T)) {
-            self.new_tab();
-        }
-        if act(sc(cmd, Key::O)) {
-            if let Some(p) = rfd::FileDialog::new().pick_file() {
-                self.open_path(p);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let cmd_shift = Modifiers::COMMAND | Modifiers::SHIFT;
+            if act(sc(cmd_shift, Key::S)) {
+                self.save(self.active, true);
+            }
+            if act(sc(cmd, Key::S)) {
+                self.save(self.active, false);
+            }
+            if act(sc(cmd, Key::N)) {
+                self.new_tab();
+            }
+            if act(sc(cmd, Key::T)) {
+                self.new_tab();
+            }
+            if act(sc(cmd, Key::O)) {
+                if let Some(p) = rfd::FileDialog::new().pick_file() {
+                    self.open_path(p);
+                }
+            }
+            if act(sc(cmd, Key::W)) {
+                self.request_close(self.active);
+            }
+            if act(sc(cmd, Key::F)) {
+                self.open_panel(Panel::Find);
+            }
+            if act(sc(cmd, Key::H)) {
+                self.open_panel(Panel::Replace);
+            }
+            if act(sc(cmd, Key::G)) {
+                self.open_panel(Panel::GoTo);
             }
         }
-        if act(sc(cmd, Key::W) ) {
-            self.request_close(self.active);
-        }
-        if act(sc(cmd, Key::F)) {
-            self.open_panel(Panel::Find);
-        }
-        if act(sc(cmd, Key::H)) {
-            self.open_panel(Panel::Replace);
-        }
-        if act(sc(cmd, Key::G)) {
-            self.open_panel(Panel::GoTo);
+        #[cfg(target_os = "macos")]
+        if act(sc(cmd, Key::T)) {
+            self.new_tab();
         }
         if act(sc(Modifiers::SHIFT, Key::F3)) {
             self.find_next(true);
         } else if act(sc(Modifiers::NONE, Key::F3)) {
             self.find_next(false);
         }
+        #[cfg(not(target_os = "macos"))]
         if act(sc(Modifiers::NONE, Key::F5)) {
             let s = chrono::Local::now().format("%-I:%M %p %-m/%-d/%Y").to_string();
             self.insert_at_cursor(&s);
         }
+        #[cfg(not(target_os = "macos"))]
         if act(sc(cmd, Key::Equals)) || act(sc(cmd, Key::Plus)) {
             self.zoom = (self.zoom + 0.1).min(5.0);
         }
+        #[cfg(not(target_os = "macos"))]
         if act(sc(cmd, Key::Minus)) {
             self.zoom = (self.zoom - 0.1).max(0.3);
         }
+        #[cfg(not(target_os = "macos"))]
         if act(sc(cmd, Key::Num0)) {
             self.zoom = 1.0;
         }
@@ -354,6 +457,7 @@ impl App {
         }
     }
 
+    #[cfg(not(target_os = "macos"))]
     fn menu(&mut self, ui: &mut egui::Ui) {
         egui::MenuBar::new().ui(ui, |ui| {
             ui.menu_button("File", |ui| {
@@ -361,6 +465,7 @@ impl App {
                     self.new_tab();
                     ui.close();
                 }
+
                 if ui.add(egui::Button::new("Open…").shortcut_text("⌘O")).clicked() {
                     ui.close();
                     if let Some(p) = rfd::FileDialog::new().pick_file() {
@@ -423,6 +528,40 @@ impl App {
                 ui.checkbox(&mut self.dark, "Dark theme");
             });
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    fn handle_menu(&mut self, ctx: &egui::Context) {
+        while let Some(event) = self.menu.next_event() {
+            match event.id.as_ref() {
+                "quit" => ctx.send_viewport_cmd(egui::ViewportCommand::Close),
+                "new" => self.new_tab(),
+                "open" => {
+                    if let Some(path) = rfd::FileDialog::new().pick_file() {
+                        self.open_path(path);
+                    }
+                }
+                "save" => { self.save(self.active, false); }
+                "save-as" => { self.save(self.active, true); }
+                "close" => self.request_close(self.active),
+                "find" => self.open_panel(Panel::Find),
+                "find-next" => self.find_next(false),
+                "replace" => self.open_panel(Panel::Replace),
+                "goto" => self.open_panel(Panel::GoTo),
+                "date" => {
+                    let date = chrono::Local::now().format("%-I:%M %p %-m/%-d/%Y").to_string();
+                    self.insert_at_cursor(&date);
+                }
+                "zoom-in" => self.zoom = (self.zoom + 0.1).min(5.0),
+                "zoom-out" => self.zoom = (self.zoom - 0.1).max(0.3),
+                "zoom-reset" => self.zoom = 1.0,
+                "status" => self.status_bar = !self.status_bar,
+                "wrap" => self.wrap = !self.wrap,
+                "dark" => self.dark = !self.dark,
+                id => eprintln!("Unknown macOS menu action: {id}"),
+            }
+        }
+        self.menu.sync(self.status_bar, self.wrap, self.dark);
     }
 
     fn tabs(&mut self, ui: &mut egui::Ui) {
@@ -542,21 +681,37 @@ impl App {
 impl eframe::App for App {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        ctx.set_visuals(if self.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
+        #[cfg(target_os = "macos")]
+        self.handle_menu(&ctx);
+        if self.dark {
+            ctx.set_visuals(egui::Visuals::dark());
+        } else {
+            let mut visuals = egui::Visuals::light();
+            visuals.window_fill = egui::Color32::WHITE;
+            visuals.panel_fill = egui::Color32::WHITE;
+            visuals.faint_bg_color = egui::Color32::from_rgb(248, 248, 248);
+            visuals.extreme_bg_color = egui::Color32::WHITE;
+            ctx.set_visuals(visuals);
+        }
         self.handle_shortcuts(&ctx);
 
-        // Confirm before quitting with unsaved changes
-        if ctx.input(|i| i.viewport().close_requested()) && self.docs.iter().any(|d| d.dirty()) {
-            if let Some(i) = self.docs.iter().position(|d| d.dirty()) {
-                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                self.active = i;
-                self.close_prompt = Some(i);
+        if ctx.input(|i| i.viewport().close_requested()) {
+            let snapshot = self.session_snapshot(&ctx);
+            match self.session_store.save(&snapshot) {
+                Ok(()) => self.last_checkpoint = Some(snapshot),
+                Err(error) => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                    self.message = Some(format!(
+                        "Could not cache your session: {error}\n\nYour documents are still open. Resolve the problem and try closing again."
+                    ));
+                }
             }
         }
 
         let title = format!("{} - Notepad", self.docs[self.active].title().trim_start_matches("● "));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
 
+        #[cfg(not(target_os = "macos"))]
         egui::Panel::top("menu").show_inside(ui, |ui| self.menu(ui));
         egui::Panel::top("tabs").show_inside(ui, |ui| {
             self.tabs(ui);
@@ -642,5 +797,6 @@ impl eframe::App for App {
             let col = before.iter().rev().take_while(|&&c| c != '\n').count() + 1;
             self.line_col = (line, col);
         }
+        self.checkpoint(&ctx);
     }
 }
